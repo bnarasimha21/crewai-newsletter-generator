@@ -121,13 +121,53 @@ def test_cli_without_llm_provider_fake_and_no_api_key_fails_cleanly(tmp_path: Pa
 
 def test_cli_help_does_not_import_streamlit() -> None:
     """A plain --help run must work even without Streamlit installed, since
-    this is the offline entry point newsletter/pipeline.py promises."""
+    this is the offline entry point newsletter/pipeline.py promises.
+
+    The assertion must run INSIDE the subprocess: checking sys.modules in
+    the pytest process after the subprocess exits (a prior version of this
+    test) only ever inspects the test runner's own imports, which never
+    import streamlit either way, so that assertion could never fail."""
     result = subprocess.run(
-        [sys.executable, "-I", "-c", "import newsletter.__main__"],
+        [
+            sys.executable, "-I", "-c",
+            "import newsletter.__main__; import sys; "
+            "assert 'streamlit' not in sys.modules, 'streamlit got imported'",
+        ],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
-    assert "streamlit" not in sys.modules
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        ["--timeout", "nan"],
+        ["--timeout", "0"],
+        ["--timeout", "-5"],
+        ["--window-days", "-1"],
+        ["--max-per-domain", "0"],
+        ["--min-items", "-1"],
+    ],
+)
+def test_cli_rejects_nonsensical_numeric_args_before_running_the_crew(
+    tmp_path: Path, bad_args: list[str]
+) -> None:
+    """argparse's type=float/type=int only checks the value parses, not
+    that it makes sense: a nan/non-positive --timeout used to reach
+    thread.join() inside generate() and raise a bare ValueError instead of
+    a clean CLI error, and negative --window-days/--min-items or a
+    --max-per-domain below 1 was silently accepted."""
+    out_dir = tmp_path / "runs"
+    result = _run_cli(
+        ["quantum computing", "--out", str(out_dir), *bad_args],
+        env_overrides={"LLM_PROVIDER": "fake"},
+    )
+    # 3 (EXIT_BAD_ARGS), not 2 (EXIT_TIMEOUT) - a caller branching on exit
+    # code must be able to tell "bad arguments" apart from "the crew hung".
+    assert result.returncode == 3
+    assert not out_dir.exists(), "must fail before creating any run directory"
+    summary = _summary_json(result.stdout)
+    assert summary["status"] == "failed"

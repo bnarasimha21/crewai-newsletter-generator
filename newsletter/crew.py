@@ -15,7 +15,7 @@ from crewai import Agent, Crew, Process, Task
 from crewai.project import CrewBase, agent, crew, task
 from crewai_tools import SerperDevTool
 
-from newsletter.guardrails import make_research_guardrail
+from newsletter.guardrails import make_brief_guardrail, make_research_guardrail
 from newsletter.models import Brief, ResearchItems
 
 DEFAULT_SEARCH_N_RESULTS = 10
@@ -75,6 +75,14 @@ class NewsletterCrew:
         self.min_items = min_items
         self.guardrail_max_retries = guardrail_max_retries
         self.provenance_tracker: Any | None = None
+        # Populated by the research guardrail on success, read by the
+        # writer guardrail below - shared by reference so the writer's
+        # output is checked against what THIS run's research stage
+        # actually verified, not a static/stale allowlist. Keyed by
+        # normalized URL, valued with the full verified Item (not just the
+        # URL), so the writer guardrail can also catch a title/source_name/
+        # published date changed out from under an otherwise-legitimate URL.
+        self.accepted_source_items: dict[str, Any] = {}
         # Deliberately no `super().__init__()` here: `@CrewBase` applies
         # `CrewBaseMeta` as this class's metaclass via decorator syntax
         # (crewai/project/crew_base.py's `_CrewBaseType.__new__`), which
@@ -131,16 +139,28 @@ class NewsletterCrew:
             window_days=self.window_days,
             max_per_domain=self.max_per_domain,
             min_items=self.min_items,
+            accepted_items=self.accepted_source_items,
         )
         research_task_obj.guardrail_max_retries = self.guardrail_max_retries
         return research_task_obj
 
     @task
     def writer_task(self) -> Task:
-        return Task(
+        writer_task_obj = Task(
             config=self.tasks_config["writer_task"],
             output_pydantic=Brief,
         )
+        # Issue 3's headline guardrail hardening only matters if the
+        # writer's final output is actually re-checked against it: without
+        # this, the writer is free to invent items, change source_url, or
+        # return fewer than min_items, and nothing downstream catches it.
+        writer_task_obj.guardrail = make_brief_guardrail(
+            accepted_items=self.accepted_source_items,
+            min_items=self.min_items,
+            today=self.today,
+        )
+        writer_task_obj.guardrail_max_retries = self.guardrail_max_retries
+        return writer_task_obj
 
     @crew
     def crew(self) -> Crew:

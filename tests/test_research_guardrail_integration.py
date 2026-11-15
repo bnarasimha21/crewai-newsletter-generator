@@ -152,6 +152,58 @@ def test_unverified_date_is_allowed_through_not_rejected():
     assert any(i.published is None for i in result.pydantic.items)
 
 
+def test_duplicate_url_under_a_different_title_is_rejected():
+    """Title-only dedup previously let the same source_url through twice
+    under two different titles; this must now be caught by URL too."""
+    items = [
+        _item(title="A", source_url="https://venture.example.com/a"),
+        _item(title="A, Reworded Headline", source_url="https://venture.example.com/a"),
+        _item(title="C", source_url="https://labs.example.org/b"),
+    ]
+    returned = {i.source_url for i in items}
+    check = _guardrail(returned, min_items=2)
+    ok, result = check(_output(ResearchItems(topic="t", items=items)))
+    assert ok is True
+    urls = {i.source_url for i in result.pydantic.items}
+    assert len(urls) == len(result.pydantic.items)  # no url kept twice
+
+
+def test_undated_items_are_capped_not_unlimited():
+    """Without a cap, submitting only undated items makes the freshness
+    window unenforceable for the whole submission. max_undated=1 here
+    means only the first undated item is kept."""
+    items = [
+        _item(title="A", source_url="https://venture.example.com/a", published=None),
+        _item(title="B", source_url="https://labs.example.org/b", published=None),
+        _item(title="C", source_url="https://another.example.net/c", published=None),
+    ]
+    returned = {i.source_url for i in items}
+    check = _guardrail(returned, min_items=1, max_undated=1)
+    ok, result = check(_output(ResearchItems(topic="t", items=items)))
+    assert ok is True
+    assert len(result.pydantic.items) == 1
+
+
+def test_accepted_items_dict_is_populated_with_kept_items_on_success():
+    """The writer-task guardrail reads this same dict (see
+    test_brief_guardrail_integration.py) to validate the final brief
+    against what research actually verified - keyed by normalized URL,
+    valued with the full Item (not just the URL), so the writer guardrail
+    can also catch a title/source_name/published date changed out from
+    under an otherwise-legitimate URL."""
+    items = [
+        _item(),
+        _item(title="B", source_url="https://venture.example.com/a"),
+        _item(title="C", source_url="https://labs.example.org/b"),
+    ]
+    returned = {i.source_url for i in items}
+    accepted: dict[str, Item] = {}
+    check = make_research_guardrail(returned_urls=returned, today=TODAY, accepted_items=accepted)
+    ok, result = check(_output(ResearchItems(topic="t", items=items)))
+    assert ok is True
+    assert accepted == {normalize_url(i.source_url): i for i in items}
+
+
 def test_same_domain_different_subdomain_counts_as_a_different_domain():
     """blog.example.com and example.com are editorially distinct, so both
     should be able to contribute up to max_per_domain items independently."""

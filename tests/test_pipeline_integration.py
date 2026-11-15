@@ -171,3 +171,32 @@ def test_generate_still_succeeds_when_the_history_db_cannot_be_opened(
     assert result.history_id is None
     assert result.pdf_path.exists()
     assert result.pdf_path.read_bytes()[:4] == b"%PDF"
+
+
+def test_generate_marks_history_failed_for_an_untyped_exception(tmp_path: Path, today) -> None:
+    """A real ValueError (not SearchFailed/RenderFailed/Timeout) raised
+    before generate() reaches any of its typed except branches - here,
+    thread.join(timeout=nan) really raises ValueError - must still mark
+    the history row as failed, not leave it stuck at status='running',
+    and must propagate the real ValueError unchanged, not a wrapped
+    SearchFailed (wrapping it would misreport an argument/environment
+    problem as "the research stage failed", and would turn a real
+    KeyboardInterrupt/SystemExit into a caught-and-reported exception
+    instead of a real interrupt)."""
+    llm, search_tool = build_golden_path("quantum computing", today, n_items=4)
+
+    with pytest.raises(ValueError, match="NaN"):
+        generate(
+            "quantum computing",
+            out_dir=tmp_path,
+            llm=llm,
+            search_tool=search_tool,
+            today=today,
+            timeout_seconds=float("nan"),
+        )
+
+    runs = list_runs(tmp_path / "history.db")
+    assert runs, "a history row must exist even for an untyped exception"
+    latest = runs[0]
+    assert latest.status == "failed"
+    assert latest.error is not None and "NaN" in latest.error

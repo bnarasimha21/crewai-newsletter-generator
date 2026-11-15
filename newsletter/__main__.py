@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from datetime import date
@@ -24,10 +25,15 @@ from newsletter.errors import RenderFailed, SearchFailed, Timeout
 from newsletter.pipeline import generate
 
 # Exit codes: 0 success, 1 generic pipeline failure, 2 timeout specifically
-# (so a CI job or cron can distinguish "the crew is stuck" from "it failed").
+# (so a CI job or cron can distinguish "the crew is stuck" from "it failed"),
+# 3 bad arguments caught before generate() ever runs. 3 is its own code, not
+# EXIT_TIMEOUT's 2: a caller branching on exit code must be able to tell
+# "the crew hung" apart from "you passed --timeout nan", and reusing 2 for
+# both would make that impossible.
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_TIMEOUT = 2
+EXIT_BAD_ARGS = 3
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -74,9 +80,37 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _arg_errors(args: argparse.Namespace) -> list[str]:
+    # argparse's `type=float`/`type=int` only check the value parses, not
+    # that it makes sense: a non-finite --timeout (nan/inf) reaches
+    # thread.join() and raises ValueError there instead of a clear CLI
+    # error, and a negative --window-days/--max-per-domain/--min-items is
+    # silently accepted and produces a guardrail that can never pass.
+    errors = []
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        errors.append("--timeout must be a finite number greater than 0")
+    if args.window_days < 0:
+        errors.append("--window-days must be 0 or greater")
+    if args.max_per_domain < 1:
+        errors.append("--max-per-domain must be 1 or greater")
+    if args.min_items < 0:
+        errors.append("--min-items must be 0 or greater")
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    arg_errors = _arg_errors(args)
+    if arg_errors:
+        # Deliberately not parser.error(): that exits with code 2, the same
+        # as EXIT_TIMEOUT, and prints to stderr only, which breaks this
+        # CLI's "always a JSON summary on stdout" contract.
+        print(json.dumps({"status": "failed", "error": "; ".join(arg_errors)}), file=sys.stdout)
+        for error in arg_errors:
+            print(f"newsletter: invalid argument: {error}", file=sys.stderr)
+        return EXIT_BAD_ARGS
 
     llm = None
     search_tool = None

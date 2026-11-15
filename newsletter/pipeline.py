@@ -178,7 +178,24 @@ def generate(
         history_path, topic=topic, started_at=started_at, run_dir=str(run_dir)
     )
 
-    recorder = TraceRecorder()
+    try:
+        recorder = TraceRecorder()
+    except BaseException as exc:  # noqa: BLE001 - mirrors the catch-all below
+        # TraceRecorder() registers itself on the shared crewai event bus;
+        # if that raises, it happened before the main try block below even
+        # starts, so without this the history row created just above would
+        # be stuck at status="running" forever - exactly what the _fail()
+        # mechanism below exists to prevent. There is no recorder yet to
+        # detach, so this calls _safe_finish_run directly instead of _fail.
+        _safe_finish_run(
+            history_path,
+            history_id,
+            finished_at=datetime.now(UTC).isoformat(),
+            status="failed",
+            error=str(exc),
+        )
+        raise
+
     result_holder: dict[str, Any] = {}
     error_holder: dict[str, BaseException] = {}
 
@@ -200,78 +217,92 @@ def generate(
         except BaseException as exc:  # noqa: BLE001 - re-raised on the calling thread
             error_holder["error"] = exc
 
-    thread = threading.Thread(target=_worker, daemon=True)
-    thread.start()
-    thread.join(timeout=timeout_seconds)
-
-    if thread.is_alive():
-        recorder.detach()
-        _safe_finish_run(
-            history_path,
-            history_id,
-            finished_at=datetime.now(UTC).isoformat(),
-            status="timeout",
-            error=f"exceeded {timeout_seconds}s timeout",
-        )
-        raise Timeout(f"Newsletter generation for {topic!r} exceeded {timeout_seconds}s")
-
-    if "error" in error_holder:
-        exc = error_holder["error"]
-        status = "failed"
+    def _fail(status: str, error: str) -> None:
+        # Centralizes the detach-then-finish-run pair so every failure exit
+        # path marks history the same way. Called from the `except`
+        # below too, so a history row is never left stuck at "running":
+        # that happened before for any exception that was not one of the
+        # three types this function explicitly checked for (e.g. a
+        # ValueError from thread.join(timeout=float("nan"))), which skipped
+        # straight past every _safe_finish_run call in this function.
         recorder.detach()
         _safe_finish_run(
             history_path,
             history_id,
             finished_at=datetime.now(UTC).isoformat(),
             status=status,
-            error=str(exc),
+            error=error,
         )
-        if isinstance(exc, (SearchFailed, RenderFailed, Timeout)):
-            raise exc
-        raise SearchFailed(f"Newsletter generation failed: {exc}") from exc
 
-    brief: Brief = result_holder["brief"]
-    search_calls: int = result_holder["search_calls"]
+    try:
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        thread.join(timeout=timeout_seconds)
 
-    brief_path = run_dir / "brief.json"
-    brief_path.write_text(brief.model_dump_json(indent=2), encoding="utf-8")
+        if thread.is_alive():
+            _fail("timeout", f"exceeded {timeout_seconds}s timeout")
+            raise Timeout(f"Newsletter generation for {topic!r} exceeded {timeout_seconds}s")
 
-    with recorder.stage("render"):
-        html = _render_template(brief, template)
-        html_path = run_dir / "newsletter.html"
-        html_path.write_text(html, encoding="utf-8")
+        if "error" in error_holder:
+            exc = error_holder["error"]
+            _fail("failed", str(exc))
+            if isinstance(exc, (SearchFailed, RenderFailed, Timeout)):
+                raise exc
+            raise SearchFailed(f"Newsletter generation failed: {exc}") from exc
 
-        pdf_path = run_dir / "newsletter.pdf"
-        try:
-            html_to_pdf(html, pdf_path)
-        except RenderFailed as exc:
-            recorder.detach()
-            _safe_finish_run(
-                history_path,
-                history_id,
-                finished_at=datetime.now(UTC).isoformat(),
-                status="failed",
-                error=str(exc),
-            )
-            raise
+        brief: Brief = result_holder["brief"]
+        search_calls: int = result_holder["search_calls"]
 
-    trace = recorder.finish(search_calls=search_calls)
-    (run_dir / "trace.json").write_text(json.dumps(trace.to_dict(), indent=2), encoding="utf-8")
+        brief_path = run_dir / "brief.json"
+        brief_path.write_text(brief.model_dump_json(indent=2), encoding="utf-8")
 
-    _safe_finish_run(
-        history_path,
-        history_id,
-        finished_at=datetime.now(UTC).isoformat(),
-        status="success",
-        tokens=trace.prompt_tokens + trace.completion_tokens,
-        estimated_cost=estimate_cost(trace.prompt_tokens, trace.completion_tokens),
-    )
+        with recorder.stage("render"):
+            html = _render_template(brief, template)
+            html_path = run_dir / "newsletter.html"
+            html_path.write_text(html, encoding="utf-8")
 
-    return NewsletterResult(
-        run_dir=run_dir,
-        brief=brief,
-        html_path=html_path,
-        pdf_path=pdf_path,
-        trace=trace,
-        history_id=history_id,
-    )
+            pdf_path = run_dir / "newsletter.pdf"
+            try:
+                html_to_pdf(html, pdf_path)
+            except RenderFailed as exc:
+                _fail("failed", str(exc))
+                raise
+
+        trace = recorder.finish(search_calls=search_calls)
+        (run_dir / "trace.json").write_text(
+            json.dumps(trace.to_dict(), indent=2), encoding="utf-8"
+        )
+
+        _safe_finish_run(
+            history_path,
+            history_id,
+            finished_at=datetime.now(UTC).isoformat(),
+            status="success",
+            tokens=trace.prompt_tokens + trace.completion_tokens,
+            estimated_cost=estimate_cost(trace.prompt_tokens, trace.completion_tokens),
+        )
+
+        return NewsletterResult(
+            run_dir=run_dir,
+            brief=brief,
+            html_path=html_path,
+            pdf_path=pdf_path,
+            trace=trace,
+            history_id=history_id,
+        )
+    except (SearchFailed, RenderFailed, Timeout):
+        # Already passed to _fail() at its raise site above - calling it
+        # again here would mark the same history row "failed" twice.
+        raise
+    except BaseException as exc:  # noqa: BLE001 - last-resort history marker, re-raised unchanged below
+        # Marks history as failed for ANY OTHER exception that reaches
+        # here, then re-raises it unchanged, never a wrapped SearchFailed.
+        # Wrapping was tried first and was wrong: it turned a
+        # KeyboardInterrupt/SystemExit into a caught-and-reported
+        # SearchFailed instead of a real interrupt, and it relabeled an
+        # OSError from a bad --out path (or any other non-pipeline
+        # exception) as "the research stage failed", which is misleading
+        # and breaks newsletter/__main__.py's `except OSError` branch for
+        # failures that happen after the run directory is created.
+        _fail("failed", str(exc))
+        raise
